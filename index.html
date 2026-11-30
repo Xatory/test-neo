@@ -5,31 +5,137 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Входящие заявки</title>
   <style>
-    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
+    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; background: #fff; color: #1f2328; font: 1rem/1.5 system-ui, sans-serif; }
     textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
-    button { padding: .4rem .8rem; font: inherit; }
-    pre { white-space: pre-wrap; }
+    button { padding: .4rem .8rem; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    [hidden] { display: none !important; }
+    #message[aria-invalid="true"] { border: 1px solid #c0392b; }
+    .notice { padding: .75rem 1rem; border-radius: .5rem; }
+    .notice-loading { color: #555; }
+    .notice-review { background: #fff4e5; border: 1px solid #e0a96d; }
+    .notice-error { background: #fdecec; border: 1px solid #e39a9a; }
+    .topic { display: inline-block; padding: .1rem .6rem; border-radius: 1rem; background: #e3ecfb; font-weight: 600; }
+    .hint { color: #555; font-size: .9rem; }
   </style>
 </head>
 <body>
   <h1>Входящие заявки</h1>
-  <form>
+  <form id="triage-form">
     <label for="message">Текст заявки</label>
-    <textarea id="message" rows="4"></textarea>
-    <button type="submit">Разобрать заявку</button>
+    <textarea id="message" rows="4" placeholder="Вставьте текст заявки клиента"></textarea>
+    <button id="submit" type="submit">Разобрать заявку</button>
   </form>
-  <pre id="result" aria-live="polite"></pre>
+  <section id="result" aria-live="polite">
+    <p id="notice" class="notice" hidden></p>
+    <div id="answer" hidden>
+      <p>Тема: <span id="topic" class="topic"></span></p>
+      <label for="draft">Черновик ответа — проверьте и поправьте перед отправкой</label>
+      <textarea id="draft" rows="6"></textarea>
+      <button id="copy" type="button">Скопировать черновик</button>
+      <p class="hint">Черновик пишет модель и может ошибаться. Что отправить клиенту, решаете вы.</p>
+    </div>
+  </section>
   <script type="module">
-    const form = document.querySelector("form");
-    const result = document.querySelector("#result");
+    const form = document.querySelector("#triage-form");
+    const message = document.querySelector("#message");
+    const submitButton = document.querySelector("#submit");
+    const notice = document.querySelector("#notice");
+    const answer = document.querySelector("#answer");
+    const topicLabel = document.querySelector("#topic");
+    const draftField = document.querySelector("#draft");
+    const copyButton = document.querySelector("#copy");
+
+    const TOPICS = new Map([["delivery", "Доставка"], ["pricing", "Цены"], ["other", "Другое"]]);
+    // Сервер ждёт модель не дольше 300 мс; клиентский лимит страхует от зависшего соединения.
+    const REQUEST_TIMEOUT_MS = 10_000;
+    const MESSAGES = {
+      empty: "Введите текст заявки: без него нечего разбирать.",
+      loading: "Разбираем заявку…",
+      review: "Автоматически разобрать не удалось: модель не успела ответить или ответила неподходяще. Обработайте заявку вручную или нажмите «Разобрать заявку» ещё раз.",
+      server: "Сервер не отвечает. Обработайте заявку вручную и повторите попытку позже.",
+    };
+
+    function showNotice(text, kind) {
+      notice.textContent = text;
+      notice.className = `notice notice-${kind}`;
+      notice.hidden = false;
+    }
+
+    // Каждый новый разбор начинается с чистого листа, чтобы черновик от прошлой
+    // заявки не уехал другому клиенту.
+    function resetResult() {
+      answer.hidden = true;
+      topicLabel.textContent = "";
+      draftField.value = "";
+      showNotice(MESSAGES.loading, "loading");
+    }
+
+    function showDraft({ topic, draft }) {
+      topicLabel.textContent = TOPICS.get(topic) ?? topic;
+      draftField.value = draft;
+      notice.textContent = "";
+      notice.hidden = true;
+      answer.hidden = false;
+    }
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const reply = await fetch("/api/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: document.querySelector("#message").value }),
-      });
-      result.textContent = JSON.stringify(await reply.json(), null, 2);
+      const text = message.value.trim();
+      resetResult();
+      if (!text) {
+        message.setAttribute("aria-invalid", "true");
+        showNotice(MESSAGES.empty, "error");
+        message.focus();
+        return;
+      }
+      message.removeAttribute("aria-invalid");
+
+      submitButton.disabled = true;
+      try {
+        const reply = await fetch("/api/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        const data = await reply.json();
+        const ready = reply.ok && data?.status === "ready"
+          && typeof data.topic === "string" && typeof data.draft === "string" && data.draft.trim();
+        if (data?.status === "invalid_input") showNotice(MESSAGES.empty, "error");
+        else if (ready) showDraft(data);
+        else if (reply.ok) showNotice(MESSAGES.review, "review");
+        else showNotice(MESSAGES.server, "error");
+      } catch {
+        showNotice(MESSAGES.server, "error");
+      } finally {
+        submitButton.disabled = false;
+      }
+    });
+
+    message.addEventListener("input", () => message.removeAttribute("aria-invalid"));
+    message.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) form.requestSubmit();
+    });
+
+    // true, если текст попал в буфер. Если буфер недоступен или не отвечает
+    // (нет прав, запрос разрешения повис), возвращаем false — тогда выделим текст.
+    function copyToClipboard(text, timeoutMs) {
+      const write = Promise.resolve()
+        .then(() => navigator.clipboard.writeText(text))
+        .then(() => true, () => false);
+      const expired = new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs));
+      return Promise.race([write, expired]);
+    }
+
+    copyButton.addEventListener("click", async () => {
+      const copied = await copyToClipboard(draftField.value, 500);
+      if (!copied) {
+        draftField.focus();
+        draftField.select();
+      }
+      copyButton.textContent = copied ? "Скопировано" : "Текст выделен — нажмите Ctrl+C";
+      setTimeout(() => { copyButton.textContent = "Скопировать черновик"; }, 2000);
     });
   </script>
 </body>
